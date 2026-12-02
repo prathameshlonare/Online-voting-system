@@ -60,3 +60,24 @@ jobs:
 
       - name: Run Bandit SAST scan
         run: bandit -r backend/lambda/
+
+  docker:
+    name: Docker Build & Trivy Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build production container image
+        run: docker build -t voting-multi:ci frontend
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'voting-multi:ci'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
