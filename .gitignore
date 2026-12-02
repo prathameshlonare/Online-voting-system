@@ -46,3 +46,11 @@ PLAN.md
 INTERVIEW-PREP.md
 resume-corrected.tex
 skills-lock.json
+
+# terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+infra/terraform/.build/
