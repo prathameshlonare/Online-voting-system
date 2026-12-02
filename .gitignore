@@ -17,6 +17,7 @@ package-lock.json
 /build
 frontend/build/
 build/
+frontend/coverage/
 
 # agents
 /.agents
