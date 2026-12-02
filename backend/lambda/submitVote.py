@@ -36,15 +36,14 @@ COGNITO_APP_CLIENT_ID = os.environ.get('COGNITO_APP_CLIENT_ID')
 
 
 
-votes_table = None
+dynamodb_client = None
 config_table = None
 try:
-    if VOTES_TABLE_NAME:
-        votes_table = dynamodb.Table(VOTES_TABLE_NAME)
+    dynamodb_client = boto3.client('dynamodb')
     if CONFIG_TABLE_NAME:
         config_table = dynamodb.Table(CONFIG_TABLE_NAME)
 except Exception as e:
-    logger.error(f"Error initializing DynamoDB table handles: {e}")
+    logger.error(f"Error initializing DynamoDB handles: {e}")
 
 cognito_keys = None
 
@@ -89,8 +88,8 @@ def lambda_handler(event, context):
     logger.info(f"Received event for submitVote: {json.dumps(event)}")
 
 
-    if not votes_table or not config_table:
-        logger.error("DynamoDB table handles (Votes or Config) not initialized.")
+    if not dynamodb_client or not config_table:
+        logger.error("DynamoDB handles (client or Config table) not initialized.")
         return {'statusCode': 503, 'headers': {'Access-Control-Allow-Origin': '*'}, 'body': json.dumps({'error': 'Server configuration error.'})}
     if not cognito_keys:
         logger.fatal("Cognito public keys not loaded.")
@@ -158,43 +157,36 @@ def lambda_handler(event, context):
             return { "statusCode": 400, "headers": { "Access-Control-Allow-Origin": "*" }, "body": json.dumps({"error": "Missing student_id or candidate selections."}) }
 
 
-        # Check if already voted for President
-        pres_vote_key = {'student_id': current_student_id, 'role_voted_for': 'President'}
-        existing_pres_vote = votes_table.get_item(Key=pres_vote_key)
-        if 'Item' in existing_pres_vote:
-             logger.warning(f"Student {current_student_id} already voted for President.")
-             return { "statusCode": 409, "headers": { "Access-Control-Allow-Origin": "*" }, "body": json.dumps({"error": "You have already voted for President."})}
-
-        # Check if already voted for Secretary
-        sec_vote_key = {'student_id': current_student_id, 'role_voted_for': 'Secretary'}
-        existing_sec_vote = votes_table.get_item(Key=sec_vote_key)
-        if 'Item' in existing_sec_vote:
-             logger.warning(f"Student {current_student_id} already voted for Secretary.")
-             return { "statusCode": 409, "headers": { "Access-Control-Allow-Origin": "*" }, "body": json.dumps({"error": "You have already voted for Secretary."})}
-
-
-
-        # Record votes using batch writer
+        # Atomically record both votes only if neither (student_id, role) exists yet
         timestamp = datetime.now().isoformat()
-
-        with votes_table.batch_writer() as batch:
-            # President vote
-            item_pres = {
-                'student_id': current_student_id, 'role_voted_for': 'President',
-                'candidate_id': president_candidate_id, 'timestamp': timestamp
-            }
-            batch.put_item(Item=item_pres)
-            logger.info(f"Prepared President vote: {item_pres}")
-
-            # Secretary vote
-            item_sec = {
-                'student_id': current_student_id, 'role_voted_for': 'Secretary',
-                'candidate_id': secretary_candidate_id, 'timestamp': timestamp
-            }
-            batch.put_item(Item=item_sec)
-            logger.info(f"Prepared Secretary vote: {item_sec}")
-
-        logger.info(f"Votes successfully recorded for student {current_student_id}.")
+        transact_items = [
+            {
+                'Put': {
+                    'TableName': VOTES_TABLE_NAME,
+                    'Item': {
+                        'student_id': {'S': str(current_student_id)},
+                        'role_voted_for': {'S': 'President'},
+                        'candidate_id': {'S': str(president_candidate_id)},
+                        'timestamp': {'S': timestamp},
+                    },
+                    'ConditionExpression': 'attribute_not_exists(student_id)',
+                }
+            },
+            {
+                'Put': {
+                    'TableName': VOTES_TABLE_NAME,
+                    'Item': {
+                        'student_id': {'S': str(current_student_id)},
+                        'role_voted_for': {'S': 'Secretary'},
+                        'candidate_id': {'S': str(secretary_candidate_id)},
+                        'timestamp': {'S': timestamp},
+                    },
+                    'ConditionExpression': 'attribute_not_exists(student_id)',
+                }
+            },
+        ]
+        dynamodb_client.transact_write_items(TransactItems=transact_items)
+        logger.info(f"Votes atomically recorded for student {current_student_id}.")
 
 
 
@@ -211,11 +203,19 @@ def lambda_handler(event, context):
     except (jwt.ExpiredSignatureError, jwt.JWTClaimsError, jwt.JWTError) as e: 
          logger.error(f"JWT Token Error: {str(e)}")
          return {'statusCode': 401, 'headers': {'Access-Control-Allow-Origin': '*'}, 'body': json.dumps({'error': f'Unauthorized: Invalid or expired token - {str(e)}.'})}
-    except ClientError as e: 
+    except ClientError as e:
         error_code = e.response.get('Error', {}).get('Code')
         error_message = e.response.get('Error', {}).get('Message')
+        if error_code == 'TransactionCanceledException':
+            reasons = [r.get('Code') for r in e.response.get('CancellationReasons', [])]
+            if 'ConditionalCheckFailed' in reasons or not reasons:
+                logger.warning(f"Duplicate vote blocked for student {claims.get('custom:student_id') if claims else 'unknown'}: {reasons}")
+                return {
+                    "statusCode": 409,
+                    "headers": {"Access-Control-Allow-Origin": "*"},
+                    "body": json.dumps({"error": "You have already voted in this election."}),
+                }
         logger.error(f"AWS ClientError: {error_code} - {error_message}", exc_info=True)
-
         return { "statusCode": 500, "headers": { "Access-Control-Allow-Origin": "*" }, "body": json.dumps({"error": f"A database error occurred: {error_message}"})}
     except json.JSONDecodeError: 
         logger.error("Invalid JSON in request body.", exc_info=True)

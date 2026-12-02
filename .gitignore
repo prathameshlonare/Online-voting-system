@@ -18,6 +18,11 @@ package-lock.json
 frontend/build/
 build/
 frontend/coverage/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
 
 # agents
 /.agents
